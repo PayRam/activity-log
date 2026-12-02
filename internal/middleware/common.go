@@ -44,20 +44,28 @@ func StatusToAPIStatus(status int) string {
 	}
 }
 
-// ReadRequestBody reads and restores the request body.
+// ReadRequestBody captures up to maxBytes of the request body for the log
+// and leaves the whole body for the handler: what was read is put back in
+// front of what was not, so a body longer than maxBytes still reaches the
+// handler complete. A multipart body (file uploads) is not captured at all:
+// it is not text worth logging and can be far larger than maxBytes.
 func ReadRequestBody(r *http.Request, maxBytes int64, redact func([]byte) []byte) (*string, error) {
 	if r == nil || r.Body == nil {
 		return nil, nil
 	}
+	if isMultipart(r.Header.Get("Content-Type")) {
+		return nil, nil
+	}
 
-	limited := io.LimitReader(r.Body, maxBytes)
-	bodyBytes, err := io.ReadAll(limited)
+	original := r.Body
+	bodyBytes, err := io.ReadAll(io.LimitReader(original, maxBytes))
 	if err != nil {
 		return nil, err
 	}
 
-	// Restore original body for downstream handlers.
-	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	// Restore the body for downstream handlers: the captured bytes, then the
+	// rest of the stream, closed through the original body.
+	r.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(bodyBytes), original), Closer: original}
 
 	if len(bodyBytes) == 0 {
 		return nil, nil
@@ -109,4 +117,15 @@ func (b *BodyCapture) String() string {
 		return b.buf.String()
 	}
 	return fmt.Sprintf("%s...", b.buf.String())
+}
+
+// readCloser is a body put back together: Reader for the bytes, Closer of the
+// original body.
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func isMultipart(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/")
 }
