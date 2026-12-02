@@ -80,6 +80,27 @@ func TestReadRequestBody(t *testing.T) {
 	if body == nil || *body != "abc" {
 		t.Fatalf("expected truncated body 'abc', got %#v", body)
 	}
+	// The handler still gets the whole body, not the captured part.
+	restored, _ = io.ReadAll(req.Body)
+	if string(restored) != "abcdef" {
+		t.Fatalf("expected the whole body 'abcdef' for the handler, got %q", string(restored))
+	}
+}
+
+func TestReadRequestBody_MultipartIsNotCapturedAndStaysWhole(t *testing.T) {
+	upload := strings.Repeat("x", 4096)
+	req := &http.Request{Header: http.Header{"Content-Type": []string{"multipart/form-data; boundary=abc"}}, Body: io.NopCloser(strings.NewReader(upload))}
+	body, err := ReadRequestBody(req, 10, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if body != nil {
+		t.Fatalf("a multipart body must not be captured, got %d bytes", len(*body))
+	}
+	restored, _ := io.ReadAll(req.Body)
+	if string(restored) != upload {
+		t.Fatalf("the upload must reach the handler whole, got %d bytes", len(restored))
+	}
 }
 
 func TestBodyCapture(t *testing.T) {
