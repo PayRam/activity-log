@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/PayRam/activity-log/internal/middleware"
 	activitylog "github.com/PayRam/activity-log/pkg/activitylog"
@@ -39,6 +40,11 @@ type Config struct {
 	SkipPaths             []string
 	SkipResponseBodyPaths []string
 	Skip                  func(*gin.Context) bool
+	// ShouldSave decides, once the handler is done, whether the request is
+	// saved. With it set nothing is written before the handler runs, so a
+	// request it refuses costs no database work. Nil saves every request. A
+	// request whose handler panics is asked about with status 500.
+	ShouldSave func(c *gin.Context, statusCode int) bool
 
 	SessionIDHeader string
 	SessionIDFunc   func(*gin.Context) string
@@ -51,6 +57,9 @@ type Config struct {
 	Async   bool
 	OnError func(error)
 }
+
+// saveTimeout bounds saving a request after its handler, with ShouldSave set.
+const saveTimeout = 10 * time.Second
 
 // Middleware returns a Gin middleware that logs activity log.
 // When called without args, it uses the package default config set by SetDefaultConfig.
@@ -111,7 +120,7 @@ func Middleware(configs ...Config) gin.HandlerFunc {
 
 		if ip != "" {
 			createReq.IPAddress = &ip
-			if cfg.GeoLookup != nil {
+			if cfg.GeoLookup != nil && cfg.ShouldSave == nil {
 				activitylog.EnrichCreateRequestWithLocation(&createReq, cfg.GeoLookup.Lookup(ip))
 			}
 		}
@@ -122,12 +131,14 @@ func Middleware(configs ...Config) gin.HandlerFunc {
 			createReq.Referer = &referer
 		}
 
-		if cfg.CreateEnricher != nil {
+		if cfg.CreateEnricher != nil && cfg.ShouldSave == nil {
 			cfg.CreateEnricher(c, &createReq)
 		}
 
 		created := true
-		if cfg.Async {
+		if cfg.ShouldSave != nil {
+			// Saved after the handler, below.
+		} else if cfg.Async {
 			go func() {
 				_, err := cfg.Client.CreateActivityLogs(context.Background(), createReq)
 				if err != nil {
@@ -144,52 +155,85 @@ func Middleware(configs ...Config) gin.HandlerFunc {
 		recorder := newGinBodyWriter(c.Writer, maxBytes, cfg.CaptureResponseBody)
 		c.Writer = recorder
 
-		c.Next()
-
-		if !created && !cfg.Async {
-			return
-		}
-
-		status := recorder.Status()
-		apiStatus := activitylog.APIStatus(middleware.StatusToAPIStatus(status))
-		method := c.Request.Method
-		endpoint := c.Request.URL.Path
-		statusCode := activitylog.HTTPStatusCode(status)
-		updateReq := activitylog.UpdateRequest{
-			SessionID:   sessionID,
-			Method:      &method,
-			Endpoint:    &endpoint,
-			APIStatus:   &apiStatus,
-			StatusCode:  &statusCode,
-			RequestBody: requestBody,
-		}
-		body := ""
-		contentType := c.Writer.Header().Get("Content-Type")
-		if cfg.CaptureResponseBody && middleware.ShouldCaptureResponseBody(contentType, endpoint, cfg.SkipResponseBodyPaths) {
-			body = redactResponseBody(cfg, recorder.Body())
-			if body != "" {
-				updateReq.ResponseBody = &body
+		if cfg.ShouldSave == nil {
+			c.Next()
+			if created || cfg.Async {
+				saveUpdate(ctx, cfg, logger, c, sessionID, requestBody, recorder, recorder.Status())
 			}
-		}
-
-		captured := &CapturedResponse{StatusCode: status, Body: body}
-		if cfg.UpdateEnricher != nil {
-			cfg.UpdateEnricher(c, &updateReq, captured)
-		}
-
-		if cfg.Async {
-			go func() {
-				_, err := cfg.Client.UpdateActivityLogSessionID(context.Background(), updateReq)
-				if err != nil {
-					handleError(cfg, logger, err)
-				}
-			}()
 			return
 		}
 
-		if _, err := cfg.Client.UpdateActivityLogSessionID(ctx, updateReq); err != nil {
-			handleError(cfg, logger, err)
+		saveIfWanted := func(status int) {
+			if !cfg.ShouldSave(c, status) {
+				return
+			}
+			// A caller who hangs up cancels the request's context; what they
+			// did is still saved.
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+			defer cancel()
+			if ip != "" && cfg.GeoLookup != nil {
+				activitylog.EnrichCreateRequestWithLocation(&createReq, cfg.GeoLookup.Lookup(ip))
+			}
+			if cfg.CreateEnricher != nil {
+				cfg.CreateEnricher(c, &createReq)
+			}
+			if _, err := cfg.Client.CreateActivityLogs(saveCtx, createReq); err != nil {
+				handleError(cfg, logger, err)
+				return
+			}
+			saveUpdate(saveCtx, cfg, logger, c, sessionID, requestBody, recorder, status)
 		}
+		defer func() {
+			if r := recover(); r != nil {
+				saveIfWanted(http.StatusInternalServerError)
+				panic(r)
+			}
+		}()
+		c.Next()
+		saveIfWanted(recorder.Status())
+	}
+}
+
+// saveUpdate completes the request's entry with what the handler answered.
+func saveUpdate(ctx context.Context, cfg Config, logger *zap.Logger, c *gin.Context, sessionID string, requestBody *string, recorder *ginBodyWriter, status int) {
+	apiStatus := activitylog.APIStatus(middleware.StatusToAPIStatus(status))
+	method := c.Request.Method
+	endpoint := c.Request.URL.Path
+	statusCode := activitylog.HTTPStatusCode(status)
+	updateReq := activitylog.UpdateRequest{
+		SessionID:   sessionID,
+		Method:      &method,
+		Endpoint:    &endpoint,
+		APIStatus:   &apiStatus,
+		StatusCode:  &statusCode,
+		RequestBody: requestBody,
+	}
+	body := ""
+	contentType := c.Writer.Header().Get("Content-Type")
+	if cfg.CaptureResponseBody && middleware.ShouldCaptureResponseBody(contentType, endpoint, cfg.SkipResponseBodyPaths) {
+		body = redactResponseBody(cfg, recorder.Body())
+		if body != "" {
+			updateReq.ResponseBody = &body
+		}
+	}
+
+	captured := &CapturedResponse{StatusCode: status, Body: body}
+	if cfg.UpdateEnricher != nil {
+		cfg.UpdateEnricher(c, &updateReq, captured)
+	}
+
+	if cfg.Async {
+		go func() {
+			_, err := cfg.Client.UpdateActivityLogSessionID(context.Background(), updateReq)
+			if err != nil {
+				handleError(cfg, logger, err)
+			}
+		}()
+		return
+	}
+
+	if _, err := cfg.Client.UpdateActivityLogSessionID(ctx, updateReq); err != nil {
+		handleError(cfg, logger, err)
 	}
 }
 
