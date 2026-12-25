@@ -28,6 +28,9 @@ type stubService struct {
 	mu      sync.Mutex
 	created []*models.ActivityLog
 	updated []*models.ActivityLog
+	// savedWithCancelledContext is set when a write came with a context
+	// that was already cancelled, which a real database refuses.
+	savedWithCancelledContext bool
 
 	createCh chan struct{}
 	updateCh chan struct{}
@@ -127,6 +130,7 @@ func (s *stubService) CreateActivityLogs(ctx context.Context, params repositorie
 	activity := createActivityModelFromParams(params)
 	s.mu.Lock()
 	s.created = append(s.created, activity)
+	s.savedWithCancelledContext = s.savedWithCancelledContext || ctx.Err() != nil
 	s.mu.Unlock()
 	if s.createCh != nil {
 		s.createCh <- struct{}{}
@@ -141,6 +145,7 @@ func (s *stubService) UpdateActivityLogSessionID(ctx context.Context, params rep
 	activity := updateActivityModelFromParams(params)
 	s.mu.Lock()
 	s.updated = append(s.updated, activity)
+	s.savedWithCancelledContext = s.savedWithCancelledContext || ctx.Err() != nil
 	s.mu.Unlock()
 	if s.updateCh != nil {
 		s.updateCh <- struct{}{}
@@ -337,6 +342,65 @@ func TestMiddlewareSkipAndError(t *testing.T) {
 	}
 	if len(svc.updated) != 0 {
 		t.Fatalf("expected update not called when create fails")
+	}
+}
+
+// With ShouldSave nothing is written before the handler, and a refused request
+// is never written at all: a flood of them costs no database work.
+func TestMiddlewareShouldSaveDecidesAfterTheHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	router := gin.New()
+	router.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { c.AbortWithStatus(http.StatusInternalServerError) }))
+	enriched := 0
+	router.Use(Middleware(Config{
+		Client:             newTestClient(t, svc),
+		CaptureRequestBody: true,
+		MaxBodyBytes:       1024,
+		CreateEnricher:     func(*gin.Context, *activitylog.CreateRequest) { enriched++ },
+		ShouldSave:         func(c *gin.Context, _ int) bool { return c.GetBool("known") },
+	}))
+	known := func(c *gin.Context) { c.Set("known", true) }
+	router.POST("/stranger", func(c *gin.Context) { c.Status(http.StatusUnauthorized) })
+	router.POST("/known", known, func(c *gin.Context) {
+		if len(svc.created) != 0 {
+			t.Error("written before the handler finished")
+		}
+		c.Status(http.StatusCreated)
+	})
+	router.POST("/panics", known, func(*gin.Context) { panic("handler bug") })
+	call := func(ctx context.Context, path string) {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path, strings.NewReader("payload")).WithContext(ctx))
+	}
+
+	call(context.Background(), "/stranger")
+	if len(svc.created) != 0 || len(svc.updated) != 0 || enriched != 0 {
+		t.Fatalf("a refused request was worked on: created %d, updated %d, enriched %d", len(svc.created), len(svc.updated), enriched)
+	}
+	call(context.Background(), "/known")
+	if len(svc.created) != 1 || len(svc.updated) != 1 || *svc.updated[0].StatusCode != http.StatusCreated || *svc.created[0].RequestBody != "payload" {
+		t.Fatalf("want one complete entry, got created %d, updated %d", len(svc.created), len(svc.updated))
+	}
+	call(context.Background(), "/panics")
+	if len(svc.updated) != 2 || *svc.updated[1].StatusCode != http.StatusInternalServerError {
+		t.Fatalf("a handler that panics must still be saved, as a 500; updated %d", len(svc.updated))
+	}
+}
+
+// Hanging up before the answer must not hide what the caller did.
+func TestMiddlewareShouldSaveSurvivesACallerWhoHangsUp(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	router := gin.New()
+	router.Use(Middleware(Config{Client: newTestClient(t, svc), ShouldSave: func(*gin.Context, int) bool { return true }}))
+	ctx, hangUp := context.WithCancel(context.Background())
+	router.POST("/change", func(c *gin.Context) { hangUp(); c.Status(http.StatusOK) })
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/change", nil).WithContext(ctx))
+	if len(svc.created) != 1 || len(svc.updated) != 1 {
+		t.Fatalf("created %d, updated %d", len(svc.created), len(svc.updated))
+	}
+	if svc.savedWithCancelledContext {
+		t.Fatal("saved with the caller's cancelled context")
 	}
 }
 

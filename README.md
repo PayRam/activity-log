@@ -418,6 +418,7 @@ Shared config fields:
 - `SkipPaths []string`
 - `Skip func(*gin.Context) bool` (Gin)
 - `Skip func(*http.Request) bool` (net/http)
+- `ShouldSave func(c *gin.Context, statusCode int) bool` (Gin): decides after the handler whether the request is saved; nothing is written before it. Use it when only some callers matter, so other traffic costs no database writes
 - `SessionIDHeader string`
 - `SessionIDFunc func(*gin.Context) string` (Gin)
 - `SessionIDFunc func(*http.Request) string` (net/http)
